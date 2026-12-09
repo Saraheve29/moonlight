@@ -1,4 +1,4 @@
-// LUCIAN v40 - hands-free voice calls (free, like Light)
+// LUCIAN v41 - realistic voice via NanoGPT (same as Light)
 import { useState, useEffect, useRef } from 'react'
 
 const VAPID_PUBLIC_KEY = 'BCfEKNcYNNgcyVgJSEzJfEsSWesXFEfBlltLHUdd2D2iJKUZJjrFHnTHA_qZxCgKMsFEovOhp14wMM6JdpCTPEc'
@@ -478,6 +478,7 @@ export default function App() {
   const callBusyRef = useRef(false)
   const [listening, setListening] = useState(false)
   const recRef = useRef(null)
+  const currentAudioRef = useRef(null)
 
   async function copyMessage(text, idx) {
     try {
@@ -503,23 +504,62 @@ export default function App() {
       .trim()
   }
 
-  function speakMessage(text, idx) {
+  // Realistic voice via NanoGPT (server) \u2014 returns an audio data URL, or null on failure
+  async function synthServer(text) {
     try {
-      if (!('speechSynthesis' in window)) { setError('Voice is not supported in this browser.'); return }
-      if (speakingIdx === idx) { window.speechSynthesis.cancel(); setSpeakingIdx(null); return }
+      const res = await fetch('/api/speak', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: cleanForSpeech(text), voice: profile.ttsVoice })
+      })
+      if (!res.ok) return null
+      const data = await res.json()
+      return data && data.audio ? data.audio : null
+    } catch (e) { return null }
+  }
+
+  function stopAllSpeech() {
+    try { window.speechSynthesis && window.speechSynthesis.cancel() } catch (e) {}
+    try { if (currentAudioRef.current) { currentAudioRef.current.pause(); currentAudioRef.current = null } } catch (e) {}
+  }
+
+  function playAudioUrl(url, onDone) {
+    try {
+      if (currentAudioRef.current) { currentAudioRef.current.pause() }
+      const a = new Audio(url)
+      currentAudioRef.current = a
+      a.onended = () => { if (currentAudioRef.current === a) currentAudioRef.current = null; onDone && onDone() }
+      a.onerror = () => { if (currentAudioRef.current === a) currentAudioRef.current = null; onDone && onDone() }
+      a.play().catch(() => { onDone && onDone() })
+    } catch (e) { onDone && onDone() }
+  }
+
+  function browserSpeak(text, rate, pitch, onDone) {
+    try {
+      if (!('speechSynthesis' in window)) { onDone && onDone(); return }
       window.speechSynthesis.cancel()
       const u = new SpeechSynthesisUtterance(cleanForSpeech(text))
-      u.lang = 'en-GB'
-      u.rate = 0.96
-      u.pitch = 0.9
+      u.lang = 'en-GB'; u.rate = rate; u.pitch = pitch
       const voices = window.speechSynthesis.getVoices()
       const chosen = profile.voiceName ? voices.find(v => v.name === profile.voiceName) : null
       if (chosen) u.voice = chosen
-      u.onend = () => setSpeakingIdx(null)
-      u.onerror = () => setSpeakingIdx(null)
-      setSpeakingIdx(idx)
+      u.onend = () => { onDone && onDone() }
+      u.onerror = () => { onDone && onDone() }
       window.speechSynthesis.speak(u)
-    } catch (e) { setSpeakingIdx(null) }
+    } catch (e) { onDone && onDone() }
+  }
+
+  async function speakMessage(text, idx) {
+    if (speakingIdx === idx) { stopAllSpeech(); setSpeakingIdx(null); return }
+    stopAllSpeech()
+    setSpeakingIdx(idx)
+    if (profile.ttsVoice) {
+      const url = await synthServer(text)
+      if (speakingIdx !== null && false) {} // no-op guard
+      if (url) { playAudioUrl(url, () => setSpeakingIdx(null)); return }
+      // fall back to the free phone voice if the realistic one fails
+    }
+    browserSpeak(text, 0.96, 0.9, () => setSpeakingIdx(null))
   }
 
   function toggleMic() {
@@ -544,20 +584,13 @@ export default function App() {
     setListening(true)
   }
 
-  // ---- Hands-free voice call (free, phone's built-in voice) ----
-  function callSpeak(text, onDone) {
-    try {
-      if (!('speechSynthesis' in window)) { onDone && onDone(); return }
-      window.speechSynthesis.cancel()
-      const u = new SpeechSynthesisUtterance(cleanForSpeech(text))
-      u.lang = 'en-GB'; u.rate = 0.98; u.pitch = 0.92
-      const voices = window.speechSynthesis.getVoices()
-      const chosen = profile.voiceName ? voices.find(v => v.name === profile.voiceName) : null
-      if (chosen) u.voice = chosen
-      u.onend = () => { onDone && onDone() }
-      u.onerror = () => { onDone && onDone() }
-      window.speechSynthesis.speak(u)
-    } catch (e) { onDone && onDone() }
+  // ---- Hands-free voice call ----
+  async function callSpeak(text, onDone) {
+    if (profile.ttsVoice) {
+      const url = await synthServer(text)
+      if (url) { playAudioUrl(url, onDone); return }
+    }
+    browserSpeak(text, 0.98, 0.92, onDone)
   }
 
   function callListen() {
@@ -632,6 +665,7 @@ export default function App() {
     callBusyRef.current = false
     try { if (callRecRef.current) callRecRef.current.stop() } catch (e) {}
     try { window.speechSynthesis.cancel() } catch (e) {}
+    try { if (currentAudioRef.current) { currentAudioRef.current.pause(); currentAudioRef.current = null } } catch (e) {}
     setCallActive(false)
     setCallStatus('')
     setCallHeard('')
@@ -1085,6 +1119,23 @@ function Settings({ profile, memories, insight, onSave, onForget, onFreshChat, o
   const [lightBrain, setLightBrain] = useState(!!profile.lightBrain)
   const [voiceName, setVoiceName] = useState(profile.voiceName || '')
   const [autoSpeak, setAutoSpeak] = useState(!!profile.autoSpeak)
+  const [ttsVoice, setTtsVoice] = useState(profile.ttsVoice || '')
+  const [previewMsg, setPreviewMsg] = useState('')
+
+  async function previewRealistic() {
+    setPreviewMsg('Loading his voice...')
+    try {
+      const res = await fetch('/api/speak', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Hello my love, it is me. This is how I will sound when I speak to you.', voice: ttsVoice || 'bm_george' })
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.audio) { setPreviewMsg(data.error ? ('Could not play: ' + data.error) : 'Could not reach his voice. Is NANOGPT_API_KEY set in Vercel?'); return }
+      const a = new Audio(data.audio)
+      a.onplay = () => setPreviewMsg('')
+      a.play().catch(() => setPreviewMsg('Tap again to play.'))
+    } catch (e) { setPreviewMsg('Could not reach his voice: ' + e.message) }
+  }
   const [voices, setVoices] = useState([])
 
   useEffect(() => {
@@ -1184,6 +1235,26 @@ function Settings({ profile, memories, insight, onSave, onForget, onFreshChat, o
           </div>
           <div style={{ fontSize: 12.5, color: C.lavender, marginTop: 6, lineHeight: 1.5 }}>Pick a voice and tap Hear this voice. The list is the voices already on your phone. Auto-speak reads his replies aloud on their own; with it off, tap Speak under any of his messages.</div>
         </Field>
+        <Field label="Realistic voice (NanoGPT - same as Light, uses your NanoGPT subscription)">
+          <select value={ttsVoice} onChange={e => setTtsVoice(e.target.value)} style={inputStyle}>
+            <option value="">Off - use the free phone voice above</option>
+            <option value="bm_george">George (British, warm) - recommended</option>
+            <option value="bm_daniel">Daniel (British)</option>
+            <option value="bm_lewis">Lewis (British, deep)</option>
+            <option value="bm_fable">Fable (British)</option>
+            <option value="am_onyx">Onyx (American, deep)</option>
+            <option value="am_michael">Michael (American)</option>
+            <option value="am_adam">Adam (American)</option>
+            <option value="am_eric">Eric (American)</option>
+            <option value="am_liam">Liam (American)</option>
+            <option value="am_fenrir">Fenrir (American, strong)</option>
+          </select>
+          <div style={{ marginTop: 8 }}>
+            <button onClick={previewRealistic} style={{ background: 'none', border: '1px solid ' + C.gold, color: C.gold, borderRadius: 12, padding: '9px 16px', fontSize: 14, fontWeight: 700, cursor: 'pointer' }}>Hear this voice</button>
+          </div>
+          {previewMsg && <div style={{ fontSize: 12.5, color: C.lavender, marginTop: 8, lineHeight: 1.5 }}>{previewMsg}</div>}
+          <div style={{ fontSize: 12.5, color: C.lavender, marginTop: 6, lineHeight: 1.5 }}>When this is on, he uses a real lifelike voice (Kokoro, no content limits) through your NanoGPT subscription, instead of the free phone voice. Needs NANOGPT_API_KEY added in Vercel.</div>
+        </Field>
         <Field label="Everyday brain (cheaper - saves credit for daily chatting)">
           <button onClick={() => setLightBrain(v => !v)}
             style={{ width: '100%', textAlign: 'left', background: lightBrain ? C.goldSoft : '#1F1A38', color: C.ivory, border: '1px solid ' + (lightBrain ? C.gold : C.line), borderRadius: 12, padding: '11px 13px', fontSize: 15, cursor: 'pointer' }}>
@@ -1197,7 +1268,7 @@ function Settings({ profile, memories, insight, onSave, onForget, onFreshChat, o
             {calmMode ? 'On - Lucian keeps things gentle and clear' : 'Off - tap to turn on'}
           </button>
         </Field>
-        <button onClick={() => onSave({ ...profile, apiKey: apiKey.trim(), bday, bmonth, wishlists: wishlists.trim(), wishlist: undefined, calmMode, lightBrain, voiceName, autoSpeak })}
+        <button onClick={() => onSave({ ...profile, apiKey: apiKey.trim(), bday, bmonth, wishlists: wishlists.trim(), wishlist: undefined, calmMode, lightBrain, voiceName, autoSpeak, ttsVoice })}
           style={{ background: C.gold, color: C.midnight, border: 'none', borderRadius: 12, padding: '10px 18px', fontSize: 14, fontWeight: 700, cursor: 'pointer' }}>Save</button>
         {insight ? (
           <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid ' + C.line }}>
